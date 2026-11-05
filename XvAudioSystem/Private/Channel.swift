@@ -40,8 +40,15 @@ class Channel {
 
     /* Where a sound actually starts, a moment after it is asked for (so volume, pan, pitch
      and filter are in place first). Its own serial queue, shared by all channels: it was
-     the main thread, where a busy screen could make sounds start late. */
-    private static let scheduleQueue = DispatchQueue(label: "XvAudioSystem.Channel.schedule", qos: .userInteractive)
+     the main thread, where a busy screen could make sounds start late.
+
+     DEFAULT PRIORITY, not user-interactive (5 Nov 2026). AVAudioPlayerNode.stop (and reset)
+     wait on the audio engine's own default-priority thread. At user-interactive this queue
+     was the higher thread waiting on the lower one, which Xcode flags as a priority
+     inversion ("Thread running at User-interactive quality-of-service class waiting on a
+     lower QoS thread"). Nothing here needs the higher class: a start is placed by host time
+     or after the 0.1 s settle, and scheduleBuffer itself is quick. */
+    private static let scheduleQueue = DispatchQueue(label: "XvAudioSystem.Channel.schedule", qos: .default)
 
     // Initialization
     init(id: Int, pitchMode:String = XvAudioConstants.kXvPitchModeTimePitch) {
