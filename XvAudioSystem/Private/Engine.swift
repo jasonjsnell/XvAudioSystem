@@ -5,6 +5,97 @@ public protocol EngineDelegate: AnyObject {
     func fftDidUpdate(withDecibelArray:[Float])
 }
 
+/* THE MISSED-CHUNK WATCH (30 Dec 2026, XvmAudioSystem.logMissedChunks). Two notes are taken on the render
+ thread, around every chunk the output asks for:
+   SKIPPED  the output's sample clock jumped ahead of where the last chunk ended: the system dropped
+            one or more chunks (what CoreAudio calls "skipping cycle due to overload").
+   LATE     making the chunk took longer than the chunk lasts.
+ The render thread only counts, into memory set aside at the start: it never prints, locks or
+ allocates. A timer on the main thread reads the counts twice a second and prints what is new. The
+ counts are read without a lock; a reading one behind is caught by the next. */
+final class RenderWatch {
+    static let shared = RenderWatch()
+
+    struct Counts {
+        var expectedSampleTime: Float64 = -1
+        var startedAt: UInt64 = 0
+        var skips: Int64 = 0
+        var skippedFrames: Float64 = 0
+        var lates: Int64 = 0
+        var worstNanos: UInt64 = 0
+        var chunkNanos: UInt64 = 0
+        var sampleRate: Float64 = 48000
+        var nanosPerTickNumer: UInt64 = 1
+        var nanosPerTickDenom: UInt64 = 1
+    }
+    private let counts: UnsafeMutablePointer<Counts>
+    private var timer: Timer?
+    private var printed: (skips: Int64, lates: Int64) = (0, 0)
+    private var isWatching = false
+    private let clock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.S"
+        return formatter
+    }()
+
+    private init() {
+        counts = UnsafeMutablePointer<Counts>.allocate(capacity: 1)
+        counts.initialize(to: Counts())
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        counts.pointee.nanosPerTickNumer = UInt64(timebase.numer)
+        counts.pointee.nanosPerTickDenom = UInt64(max(timebase.denom, 1))
+    }
+
+    func watch(_ unit: AudioUnit) {
+        guard !isWatching else { return }
+        isWatching = true
+        counts.pointee.sampleRate = AVAudioSession.sharedInstance().sampleRate
+        let status = AudioUnitAddRenderNotify(unit, { refCon, flags, timeStamp, _, frames, _ in
+            let counts = refCon.assumingMemoryBound(to: RenderWatch.Counts.self)
+            let now = mach_absolute_time()
+            if flags.pointee.contains(.unitRenderAction_PreRender) {
+                let sampleTime = timeStamp.pointee.mSampleTime
+                let expected = counts.pointee.expectedSampleTime
+                if expected >= 0, sampleTime > expected + 0.5 {
+                    counts.pointee.skips += 1
+                    counts.pointee.skippedFrames += sampleTime - expected
+                }
+                counts.pointee.expectedSampleTime = sampleTime + Float64(frames)
+                counts.pointee.startedAt = now
+                counts.pointee.chunkNanos = UInt64(Float64(frames) / counts.pointee.sampleRate * 1_000_000_000)
+            } else if flags.pointee.contains(.unitRenderAction_PostRender), counts.pointee.startedAt > 0 {
+                let nanos = (now - counts.pointee.startedAt) * counts.pointee.nanosPerTickNumer / counts.pointee.nanosPerTickDenom
+                if nanos > counts.pointee.chunkNanos {
+                    counts.pointee.lates += 1
+                    if nanos > counts.pointee.worstNanos { counts.pointee.worstNanos = nanos }
+                }
+            }
+            return noErr
+        }, counts)
+        guard status == noErr else {
+            print("AUDIO | the missed-chunk watch could not be set up (status \(status))")
+            return
+        }
+        print("AUDIO | watching for missed chunks")
+        DispatchQueue.main.async {
+            self.timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in self.report() }
+        }
+    }
+
+    private func report() {
+        let now = counts.pointee
+        let newSkips = now.skips - printed.skips, newLates = now.lates - printed.lates
+        guard newSkips > 0 || newLates > 0 else { return }
+        printed = (now.skips, now.lates)
+        let chunkMs = Double(now.chunkNanos) / 1_000_000
+        var parts: [String] = []
+        if newSkips > 0 { parts.append("\(newSkips) skipped by the system (\(Int(now.skippedFrames)) samples lost so far)") }
+        if newLates > 0 { parts.append(String(format: "%d made late (the slowest so far took %.1f ms)", Int(newLates), Double(now.worstNanos) / 1_000_000)) }
+        print("AUDIO | MISSED CHUNK | \(clock.string(from: Date())) | " + parts.joined(separator: ", ") + String(format: " | a chunk is %.1f ms", chunkMs))
+    }
+}
+
 class Engine {
     
     public weak var delegate: EngineDelegate?
@@ -412,6 +503,7 @@ class Engine {
         } catch {
             print("Error starting audio engine: \(error.localizedDescription)")
         }
+        if XvmAudioSystem.logMissedChunks, let unit = audioEngine.outputNode.audioUnit { RenderWatch.shared.watch(unit) }
         
         return audioEngine.outputNode.audioUnit
     }

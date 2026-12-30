@@ -13,6 +13,13 @@ public class XvmAudioSystem: EngineDelegate {
 
     ///CHANNEL | a line when a channel is handed to a new sound while its last one is still sounding and has to be cut (26 Oct 2026, additive, testing).
     public static var logChannelCuts = false
+
+    /* AUDIO | a line when the render thread misses a chunk (30 Dec 2026, additive, testing; Jason: pops that
+     "musicians pick up on"). Sound is made in chunks (the IO buffer); a chunk that is not finished in
+     time, or that the system skips, is a gap in the output, heard as a pop. With this true, set
+     before setup, the output is watched and a line is printed within half a second of each miss,
+     with the time of day. No line at a pop means the pop is in a sound itself, not a missed chunk. */
+    public static var logMissedChunks = false
     
     private let debug:Bool = false
 
