@@ -428,6 +428,30 @@ public class XvmAudioSystem: EngineDelegate {
     public func set(limiterEnabled: Bool) {
         engine.set(limiterEnabled: limiterEnabled)
     }
+    /* MASTER EQ (29 Dec 2026, additive). Five bands on everything the app plays, after the master
+     gain and before the limiter. Off to start: an app that never calls these hears no change.
+     Each band is a low shelf, a bell or a high shelf, with a frequency in Hz, a gain in dB
+     (-24 to 24) and, for a bell, a width in octaves (0.05 to 5). */
+    public enum MasterEQShape { case lowShelf, bell, highShelf }
+    /* The power spectrum of the sound after the master EQ (30 Dec 2026, additive): called for each audio
+     buffer, about ten times a second, off the main thread, with one value per bin from 0 Hz to half
+     the sample rate. Pass nil to stop; nothing is computed while it is nil. */
+    public func set(outputSpectrum: ((_ power: [Float], _ sampleRate: Double) -> Void)?) {
+        engine.set(outputSpectrum: outputSpectrum)
+    }
+
+    public func set(masterEQEnabled: Bool) {
+        engine.set(masterEQEnabled: masterEQEnabled)
+    }
+    public func set(masterEQBand index: Int, shape: MasterEQShape, frequency: Float, gainDb: Float, bandwidthOctaves: Float = 1) {
+        let type: AVAudioUnitEQFilterType
+        switch shape {
+        case .lowShelf: type = .lowShelf
+        case .bell: type = .parametric
+        case .highShelf: type = .highShelf
+        }
+        engine.set(masterEQBand: index, type: type, frequency: frequency, gainDb: gainDb, bandwidthOctaves: bandwidthOctaves)
+    }
     /* A meter on the output (8 Oct 2026, additive, for tuning): called every so many
      seconds, on the audio thread, with that stretch's loudest peak and average level in
      dB full scale. nil turns it off. */

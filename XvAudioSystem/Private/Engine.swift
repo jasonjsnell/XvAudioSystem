@@ -67,6 +67,9 @@ class Engine {
      limiter bypassed to start, so nothing changes until an app asks. */
     private let masterMixer = AVAudioMixerNode()
     private var limiter: AVAudioUnitEffect?
+    /* MASTER EQ (29 Dec 2026, additive): five bands between the master gain and the limiter, so a
+     boost is still caught by the limiter. Bypassed to start, so nothing changes until an app asks. */
+    private var masterEQ: AVAudioUnitEQ?
 
     private func connectToOutput(_ node: AVAudioNode, format: AVAudioFormat) {
         if limiter == nil {
@@ -76,9 +79,15 @@ class Engine {
                                                         componentFlags: 0, componentFlagsMask: 0)
             let unit = AVAudioUnitEffect(audioComponentDescription: description)
             unit.bypass = true
+            let eq = AVAudioUnitEQ(numberOfBands: 5)
+            eq.bypass = true
+            for band in eq.bands { band.bypass = true }
             audioEngine.attach(masterMixer)
+            audioEngine.attach(eq)
             audioEngine.attach(unit)
-            audioEngine.connect(masterMixer, to: unit, format: format)
+            audioEngine.connect(masterMixer, to: eq, format: format)
+            audioEngine.connect(eq, to: unit, format: format)
+            masterEQ = eq
             audioEngine.connect(unit, to: audioEngine.outputNode, format: format)
             limiter = unit
         }
@@ -126,6 +135,45 @@ class Engine {
     ///The master gain in dB (-60 to +24), on everything the app plays.
     func set(masterGainDb: Float) {
         masterMixer.outputVolume = powf(10, min(max(masterGainDb, -60), 24) / 20)
+    }
+    ///The master EQ on or off (off to start). Off, the sound passes through untouched.
+    /* THE SPECTRUM AFTER THE ROOM EQ (30 Dec 2026, additive, for the Odyssey EQ page): a tap on the EQ's
+     output hands each buffer's power spectrum to the caller, on the tap's own thread: one value for
+     each bin from 0 Hz to half the sample rate, with the sample rate. nil removes the tap, and no
+     FFT runs while there is none. The size is the largest power of two the buffer holds, 4096 at
+     most. The level meter's tap is on the limiter, a different node, so the two do not collide. */
+    func set(outputSpectrum: ((_ power: [Float], _ sampleRate: Double) -> Void)?) {
+        guard let masterEQ else { return }
+        masterEQ.removeTap(onBus: 0)
+        guard let outputSpectrum else { return }
+        let format = masterEQ.outputFormat(forBus: 0)
+        var fft: FFTProcessor?
+        var fftSize = 0
+        masterEQ.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
+            let frames = Int(buffer.frameLength)
+            guard frames >= 256 else { return }
+            let size = min(4096, 1 << Int(log2(Double(frames))))
+            if size != fftSize {
+                fft = FFTProcessor(bufferSize: size)
+                fftSize = size
+            }
+            guard let fft else { return }
+            outputSpectrum(fft.performFFT(buffer: buffer), format.sampleRate)
+        }
+    }
+
+    func set(masterEQEnabled: Bool) {
+        masterEQ?.bypass = !masterEQEnabled
+    }
+    ///One band of the master EQ (0 to 4): its shape, centre or corner frequency, gain in dB and, for a bell, its width in octaves.
+    func set(masterEQBand index: Int, type: AVAudioUnitEQFilterType, frequency: Float, gainDb: Float, bandwidthOctaves: Float) {
+        guard let eq = masterEQ, eq.bands.indices.contains(index) else { return }
+        let band = eq.bands[index]
+        band.filterType = type
+        band.frequency = min(max(frequency, 20), 20000)
+        band.gain = min(max(gainDb, -24), 24)
+        band.bandwidth = min(max(bandwidthOctaves, 0.05), 5)
+        band.bypass = false
     }
     ///The peak limiter on the output, on or off (off to start).
     func set(limiterEnabled: Bool) {
