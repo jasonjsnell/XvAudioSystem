@@ -13,10 +13,76 @@ public protocol EngineDelegate: AnyObject {
  The render thread only counts, into memory set aside at the start: it never prints, locks or
  allocates. A timer on the main thread reads the counts twice a second and prints what is new. The
  counts are read without a lock; a reading one behind is caught by the next. */
+/* THE CLICK WATCH (31 Dec 2026, XvmAudioSystem.logClicks). In the same render notify, after each chunk is
+ made, its samples (the first channel) are read. For each sample the watch works out how far it sits from
+ the straight line through its two neighbours (x[n] - 2 x[n-1] + x[n-2]). Smooth sound keeps that small; a
+ break in the wave makes one large value. A sample is a click when that value is over clickFloor, over
+ clickRatio times the average of the 64 samples before it, and over clickRatio times the average of the
+ 64 samples after it. The last test is what tells a click from a bright note starting, which stays
+ jagged afterwards. Only counted on the render thread; printed by the same timer as the missed chunks. */
+/* WHAT THE FRAMEWORK LAST DID (31 Dec 2026, for the click lines). Channel notes each start, each stop of a
+ channel that was not silent, and each step of 0.05 or more in a channel's volume. Never touched by the
+ render thread. Nothing is noted with logClicks false. */
+enum SoundNotes {
+    struct Note { var channel: Int; var detail: String; var at: UInt64 }
+    private static let lock = NSLock()
+    private static var labels: [Int: String] = [:]
+    private static var lastStart: Note?
+    private static var lastStop: Note?
+    private static var lastStep: Note?
+    static let stepSize: Float = 0.05
+
+    static func label(channel: Int, as name: String) {
+        lock.lock(); labels[channel] = name; lock.unlock()
+    }
+    static func started(channel: Int, atVolume volume: Float) {
+        guard XvmAudioSystem.logClicks else { return }
+        lock.lock(); labels[channel] = nil
+        lastStart = Note(channel: channel, detail: String(format: "at volume %.2f", volume), at: mach_absolute_time()); lock.unlock()
+    }
+    static func stopped(channel: Int, atVolume volume: Float) {
+        guard XvmAudioSystem.logClicks, volume > 0.001 else { return }
+        lock.lock(); lastStop = Note(channel: channel, detail: String(format: "at volume %.2f", volume), at: mach_absolute_time()); lock.unlock()
+    }
+    static func volume(channel: Int, from: Float, to: Float) {
+        guard XvmAudioSystem.logClicks, abs(to - from) >= stepSize else { return }
+        lock.lock(); lastStep = Note(channel: channel, detail: String(format: "%.2f to %.2f", from, to), at: mach_absolute_time()); lock.unlock()
+    }
+    ///The three notes as text, each with how long before `host` it happened (only those in the 2 s before it).
+    static func describe(before host: UInt64, nanosPerTick: Double) -> String {
+        lock.lock(); defer { lock.unlock() }
+        func line(_ title: String, _ note: Note?) -> String? {
+            guard let note, note.at <= host else { return nil }
+            let ms = Double(host - note.at) * nanosPerTick / 1_000_000
+            guard ms <= 2000 else { return nil }
+            let name = labels[note.channel].map { " (\($0))" } ?? ""
+            return String(format: "%@ %.0f ms before, channel %d%@, %@", title, ms, note.channel, name, note.detail)
+        }
+        let parts = [line("a sound started", lastStart), line("a sounding channel was stopped", lastStop), line("a volume step", lastStep)].compactMap { $0 }
+        return parts.isEmpty ? "nothing started, stopped or stepped in the 2 s before" : parts.joined(separator: "; ")
+    }
+}
+
 final class RenderWatch {
     static let shared = RenderWatch()
+    static let clickFloor: Float = 0.003   //of full scale: a loud low pad's own curve is about 0.0005
+    static let clickRatio: Float = 8      //6 would call a click about five times a minute in steady white noise (the tension sounds); 8 does not
+    static let clickWindow: Int32 = 64     //samples after the jump that must be smooth again
 
     struct Counts {
+        //the click watch
+        var clicksOn = false
+        var x1: Float = 0
+        var x2: Float = 0
+        var average: Float = 0
+        var candidate: Float = 0
+        var candidateLeft: Int32 = 0
+        var candidateSum: Float = 0
+        var candidateHost: UInt64 = 0
+        var clicks: Int64 = 0
+        var biggest: Float = 0
+        var clickHost: UInt64 = 0
+        var samplesRead: Int64 = 0
         var expectedSampleTime: Float64 = -1
         var startedAt: UInt64 = 0
         var skips: Int64 = 0
@@ -31,6 +97,9 @@ final class RenderWatch {
     private let counts: UnsafeMutablePointer<Counts>
     private var timer: Timer?
     private var printed: (skips: Int64, lates: Int64) = (0, 0)
+    private var printedClicks: Int64 = 0
+    private var reports = 0
+    private var saidNoSamples = false
     private var isWatching = false
     private let clock: DateFormatter = {
         let formatter = DateFormatter()
@@ -51,7 +120,8 @@ final class RenderWatch {
         guard !isWatching else { return }
         isWatching = true
         counts.pointee.sampleRate = AVAudioSession.sharedInstance().sampleRate
-        let status = AudioUnitAddRenderNotify(unit, { refCon, flags, timeStamp, _, frames, _ in
+        counts.pointee.clicksOn = XvmAudioSystem.logClicks
+        let status = AudioUnitAddRenderNotify(unit, { refCon, flags, timeStamp, _, frames, ioData in
             let counts = refCon.assumingMemoryBound(to: RenderWatch.Counts.self)
             let now = mach_absolute_time()
             if flags.pointee.contains(.unitRenderAction_PreRender) {
@@ -70,6 +140,40 @@ final class RenderWatch {
                     counts.pointee.lates += 1
                     if nanos > counts.pointee.worstNanos { counts.pointee.worstNanos = nanos }
                 }
+                //the click watch: the first channel of the chunk just made, 32-bit float samples only
+                if counts.pointee.clicksOn, let ioData, ioData.pointee.mNumberBuffers > 0 {
+                    let buffer = ioData.pointee.mBuffers
+                    let stride = Int(max(buffer.mNumberChannels, 1))
+                    if let data = buffer.mData, Int(buffer.mDataByteSize) == Int(frames) * 4 * stride {
+                        let samples = data.assumingMemoryBound(to: Float.self)
+                        var c = counts.pointee
+                        for frame in 0..<Int(frames) {
+                            let x = samples[frame * stride]
+                            let jump = abs(x - 2 * c.x1 + c.x2)
+                            c.x2 = c.x1; c.x1 = x
+                            if c.candidateLeft > 0 {
+                                c.candidateLeft -= 1
+                                if c.candidateLeft < RenderWatch.clickWindow - 3 { c.candidateSum += jump } //the jump's own echo, 3 samples, is not counted
+                                if c.candidateLeft == 0, c.candidateSum / Float(RenderWatch.clickWindow - 3) * RenderWatch.clickRatio < c.candidate {
+                                    c.clicks += 1
+                                    c.clickHost = c.candidateHost
+                                    if c.candidate > c.biggest { c.biggest = c.candidate }
+                                }
+                            } else {
+                                if jump > RenderWatch.clickFloor, jump > RenderWatch.clickRatio * c.average {
+                                    c.candidate = jump; c.candidateLeft = RenderWatch.clickWindow; c.candidateSum = 0; c.candidateHost = now
+                                }
+                                c.average += (jump - c.average) / 64
+                            }
+                        }
+                        c.samplesRead += Int64(frames)
+                        counts.pointee.x1 = c.x1; counts.pointee.x2 = c.x2; counts.pointee.average = c.average
+                        counts.pointee.candidate = c.candidate; counts.pointee.candidateLeft = c.candidateLeft
+                        counts.pointee.candidateSum = c.candidateSum; counts.pointee.candidateHost = c.candidateHost
+                        counts.pointee.clicks = c.clicks; counts.pointee.biggest = c.biggest
+                        counts.pointee.clickHost = c.clickHost; counts.pointee.samplesRead = c.samplesRead
+                    }
+                }
             }
             return noErr
         }, counts)
@@ -77,7 +181,7 @@ final class RenderWatch {
             print("AUDIO | the missed-chunk watch could not be set up (status \(status))")
             return
         }
-        print("AUDIO | watching for missed chunks")
+        print(XvmAudioSystem.logClicks ? "AUDIO | watching for missed chunks and for clicks in the output" : "AUDIO | watching for missed chunks")
         DispatchQueue.main.async {
             self.timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in self.report() }
         }
@@ -85,6 +189,7 @@ final class RenderWatch {
 
     private func report() {
         let now = counts.pointee
+        reportClicks(now)
         let newSkips = now.skips - printed.skips, newLates = now.lates - printed.lates
         guard newSkips > 0 || newLates > 0 else { return }
         printed = (now.skips, now.lates)
@@ -93,6 +198,24 @@ final class RenderWatch {
         if newSkips > 0 { parts.append("\(newSkips) skipped by the system (\(Int(now.skippedFrames)) samples lost so far)") }
         if newLates > 0 { parts.append(String(format: "%d made late (the slowest so far took %.1f ms)", Int(newLates), Double(now.worstNanos) / 1_000_000)) }
         print("AUDIO | MISSED CHUNK | \(clock.string(from: Date())) | " + parts.joined(separator: ", ") + String(format: " | a chunk is %.1f ms", chunkMs))
+    }
+
+    private func reportClicks(_ now: Counts) {
+        guard now.clicksOn else { return }
+        reports += 1
+        if !saidNoSamples, reports == 20, now.samplesRead == 0 { //10 s in and nothing could be read
+            saidNoSamples = true
+            print("AUDIO | CLICK | the click watch cannot read the output's samples on this device: no click lines will come")
+        }
+        let new = now.clicks - printedClicks
+        guard new > 0 else { return }
+        printedClicks = now.clicks
+        counts.pointee.biggest = 0 //the next line's own biggest
+        let nanosPerTick = Double(now.nanosPerTickNumer) / Double(now.nanosPerTickDenom)
+        let ago = Double(mach_absolute_time() - now.clickHost) * nanosPerTick / 1_000_000_000
+        let stamp = clock.string(from: Date().addingTimeInterval(-ago))
+        print(String(format: "AUDIO | CLICK | %@ | %d in the output, the largest a jump of %.1f dB | ", stamp, Int(new), 20 * log10(Double(max(now.biggest, 0.000001))))
+              + SoundNotes.describe(before: now.clickHost, nanosPerTick: nanosPerTick))
     }
 }
 
@@ -503,7 +626,7 @@ class Engine {
         } catch {
             print("Error starting audio engine: \(error.localizedDescription)")
         }
-        if XvmAudioSystem.logMissedChunks, let unit = audioEngine.outputNode.audioUnit { RenderWatch.shared.watch(unit) }
+        if XvmAudioSystem.logMissedChunks || XvmAudioSystem.logClicks, let unit = audioEngine.outputNode.audioUnit { RenderWatch.shared.watch(unit) }
         
         return audioEngine.outputNode.audioUnit
     }

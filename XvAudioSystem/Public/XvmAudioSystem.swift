@@ -20,6 +20,23 @@ public class XvmAudioSystem: EngineDelegate {
      before setup, the output is watched and a line is printed within half a second of each miss,
      with the time of day. No line at a pop means the pop is in a sound itself, not a missed chunk. */
     public static var logMissedChunks = false
+
+    /* AUDIO | CLICK | a line when the finished output itself has a click in it (31 Dec 2026, additive, testing;
+     Jason: pops in a journey with no missed chunk and no cut channel in the log). With this true, set
+     before setup, the samples going out to the speaker are read one by one (RenderWatch, in Engine.swift).
+     A click is one sample that jumps away from the smooth line of the samples around it, far more than
+     the sound just before it and just after it does. It is found however loud the music is, which the
+     app's own level meter could not do. Each line gives the time of day, the size of the jump, and what
+     the framework last did before it: the last sound started, the last sound stopped while it was not
+     silent, and the last large step in a channel's volume, each with how long before the click. A soft
+     thump with no sharp edge is not found by this. label(channel:as:) gives a channel a name for these lines. */
+    public static var logClicks = false
+
+    ///Names what is playing on a channel, for the AUDIO | CLICK | lines only (31 Dec 2026, additive). Costs nothing with logClicks false.
+    public func label(channel index: Int, as name: String) {
+        guard XvmAudioSystem.logClicks else { return }
+        SoundNotes.label(channel: index, as: name)
+    }
     
     private let debug:Bool = false
 

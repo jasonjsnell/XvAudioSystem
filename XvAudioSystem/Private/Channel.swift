@@ -255,6 +255,7 @@ class Channel {
         }
         stateLock.unlock()
         if sounding {
+            SoundNotes.stopped(channel: id, atVolume: mixerNode.outputVolume)
             if XvmAudioSystem.logChannelCuts { print("CHANNEL | cut while still sounding: a new sound took the channel (a click can come from here)") }
             stopPlayback()
         }
@@ -271,6 +272,7 @@ class Channel {
         at startTime: AVAudioTime? = nil
     ) -> Bool {
 
+        SoundNotes.started(channel: id, atVolume: volume) //for the click log (31 Dec 2026)
         // Retain buffer, and make this the current sound
         //a buffer whose channel count differs from the player's output (a mono voice clip on a stereo
         //graph) is copied into a buffer that matches first (23 Oct 2026, additive): scheduleBuffer
@@ -408,6 +410,7 @@ class Channel {
      any later start on this channel, so a sound asked for right after the stop is not cut. */
     func stopPlayback() {
         stateLock.lock()
+        if isPlaying { SoundNotes.stopped(channel: id, atVolume: mixerNode.outputVolume) } //for the click log (31 Dec 2026)
         playID += 1 //any pending start or completion of the stopped sound no longer counts
         currentBuffer = nil
         isPlaying = false
@@ -480,6 +483,7 @@ class Channel {
     
     // Set volume
     func setVolume(_ volume: Float) {
+        SoundNotes.volume(channel: id, from: mixerNode.outputVolume, to: volume) //for the click log (31 Dec 2026)
         mixerNode.outputVolume = volume
     }
     
